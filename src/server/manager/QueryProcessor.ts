@@ -61,7 +61,7 @@ export class QueryProcessor {
     lap('PROCESSING-SOUND');
 
     // Step 1: Always use pre-captured photo, or fallback capture
-    let photos: Buffer[] = [];
+    let photos: { buffer: Buffer; mimeType: string }[] = [];
     let photoDataUrl: string | undefined;
 
     if (hasCamera) {
@@ -160,11 +160,6 @@ export class QueryProcessor {
         query,
         photos: photos.length > 0 ? photos : undefined,
         context,
-        onToolCall: (toolName) => {
-          if (toolName === 'search') {
-            this.showStatus("Searching...", hasDisplay);
-          }
-        },
       });
       response = result.response;
     } catch (error) {

@@ -38,8 +38,8 @@ QueryProcessor.processQuery():
   2. resolve photo (pre-captured at wake-word time, or fallback capture with a 10s cap)
   3. broadcast user message + "processing" state to the webview via SSE
   4. fetch location/weather if the query needs it (keyword-based, cached)
-  5. build AgentContext (capabilities, location, time, notifications, chat history)
-  6. generateResponse() → Mastra Agent.generate() with text + image content parts
+  5. build AgentContext (capabilities, location, time, notifications) + chat history messages
+  6. generateResponse() → POST to the externally-hosted Hermes Agent's /v1/chat/completions
   7. output: session.layouts.showTextWall() for HUD, AudioManager.speak() (TTS) for speaker
   8. save the turn to ChatHistoryManager, broadcast AI message + "idle" state
 ```
@@ -48,31 +48,33 @@ The React frontend (`src/frontend/`) is a separate concern: it authenticates via
 
 ## Where the AI actually lives
 
-There are **two separate AI touchpoints**, both calling Google's Gemini API — one is Mastra-wrapped and live, the other is a raw-fetch helper that exists but isn't wired into the runtime pipeline:
+There are **two separate AI touchpoints** with two separate backends: the main conversational agent now talks to an externally-hosted **Hermes Agent** (NousResearch) gateway; a second, still-shelved component calls Google's Gemini API directly.
 
-### 1. The main conversational agent (live, in production path)
+### 1. The main conversational agent (live, in production path) — Hermes Agent
 
-- **`src/server/agent/MentraAgent.ts`** — `createMentraAgent()` builds a fresh Mastra `Agent` per query (not a singleton — instructions depend on per-query context like device capabilities and whether a photo was captured). `generateResponse()` is the entry point called by `QueryProcessor`; it calls `agent.generate([...])` with `maxSteps: 5` and a multimodal content array (`text` + `image` parts, current photo first, then up to 2 previous photos each with a `[CURRENT photo]` / `[PREVIOUS photo N]` label so the model doesn't answer about a stale image).
-- **Model**: `AGENT_SETTINGS.model` in `src/server/constants/config.ts` — `` `google/${process.env.LLM_MODEL || 'gemini-3.1-flash-lite-preview'}` ``. Swappable purely via the `LLM_MODEL` env var (Mastra/AI-SDK provider-prefixed string, so switching provider would mean changing the `google/` prefix too — see `LLM_PROVIDER` used only for the *display* string in the prompt, not for actually selecting a provider).
-- **System prompt**: built fresh per query by `src/server/agent/prompt.ts` → `buildSystemPrompt()`. It's assembled from sections: identity (tells the model its own name/model/provider — `LLM_MODEL`/`LLM_PROVIDER` are injected directly into the prompt text so the assistant can honestly answer "what model are you?"), device capabilities (what hardware is/isn't present — this changes tool-use and refusal behavior), response length (hard word caps: 15 words for HUD, 17/50/100 for speaker QUICK/STANDARD/DETAILED — `classifyResponseMode()` picks the mode via regex on the query), tool usage guidance, vision instructions (only included if a camera exists AND a photo was actually captured this turn), context (location/weather/time/notifications/conversation history), and TTS-specific or display-specific output formatting.
-- **Tools** (`src/server/agent/tools/`), all Mastra `createTool()` + Zod schemas:
-  - `search.tool.ts` — web search via **Jina AI** (`s.jina.ai`, `X-Respond-With: no-content` for fast SERP snippets, top 5 results). Requires `JINA_API_KEY`; degrades to "not available" text if missing. Prompt explicitly caps the agent at one search call per query.
-  - `calculator.tool.ts` — arithmetic via `expr-eval`'s `Parser` (no `eval()`).
-  - `thinking.tool.ts` — a scratchpad tool; logs the model's reasoning server-side but returns nothing to the user (no visible chain-of-thought).
-- **maxSteps: 5** bounds tool-call iterations per query (`AGENT_SETTINGS.maxSteps`).
+The app no longer runs its own LLM agent or defines its own tools. It calls out to a self-hosted [Hermes Agent](https://hermes-agent.nousresearch.com/docs) instance over HTTP and lets Hermes' own reasoning and tools (including web search) do the work.
 
-### 2. The visual query classifier (implemented, currently unused at runtime)
+- **Hermes Agent is not a hosted API** — it's an MIT-licensed, self-hosted CLI/gateway process (Python + Node) that someone runs themselves (`hermes gateway`, with `API_SERVER_ENABLED=true`) against whatever LLM provider *it's* configured with (OpenRouter, Anthropic, Nous Portal, etc.). That gateway exposes an **OpenAI-compatible HTTP API** (default port 8642). This app assumes that gateway is **already running somewhere external** — `HERMES_API_URL`/`HERMES_API_KEY` point at it. This repo does not build, deploy, or manage the Hermes process itself.
+- **`src/server/agent/MentraAgent.ts`** — `generateResponse()` is the entry point called by `QueryProcessor`. It builds an OpenAI-format `messages` array (`system` + one `user`/`assistant` pair per turn from `ChatHistoryManager.getRecentTurns()` + a final multimodal `user` message with `text` and `image_url` parts) and `POST`s it to `` `${HERMES_API_URL}/chat/completions` `` with `Authorization: Bearer ${HERMES_API_KEY}`, non-streaming, guarded by a 30s `AbortController` timeout. The response text is `data.choices[0].message.content` — standard OpenAI chat-completions shape.
+- **Photos** are sent as `{type:"image_url", image_url:{url: "data:<mime>;base64,..."}}` parts — current photo first, then up to 2 previous photos, each preceded by the same `[CURRENT photo]` / `[PREVIOUS photo N]` label text part as before, so the model doesn't answer about a stale image. This depends on the externally-hosted Hermes instance being configured with a vision-capable provider — that's outside this repo's control.
+- **Model**: `HERMES_SETTINGS.model` in `src/server/constants/config.ts`, defaulting to `hermes-agent`. Per Hermes' own docs this field is **cosmetic** — the real underlying LLM is chosen server-side on the Hermes host and isn't something this app can see or control.
+- **System prompt**: still built fresh per query by `src/server/agent/prompt.ts` → `buildSystemPrompt()`, sent as the `system` message (Hermes layers this on top of its own default system prompt rather than replacing it). Sections: identity (now identifies at the agent-platform level — "powered by Hermes Agent, from Nous Research" — rather than naming a specific foundation model, since that's no longer knowable), device capabilities, response length (unchanged hard word caps), a **tool use boundary** section (see below), vision/vision-failed, context (location/weather/time/notifications — conversation history no longer lives here, see next point), and TTS/display formatting.
+- **Conversation history** moved out of prompt text and into real `messages`: `ChatHistoryManager.getRecentTurns()` becomes alternating `{role:"user"}`/`{role:"assistant"}` messages ahead of the current turn, instead of a "Conversation History" block inside the system prompt.
+- **Tools are gone from this codebase.** Hermes runs with its **default `hermes-api-server` toolset**, which is broad — web search, terminal, file read/write, browser automation, code execution, cron/scheduling, and (if configured) home automation — all available to a spoken query, not scoped down by this app. The `buildToolBoundarySection()` in `prompt.ts` is the mitigation: it explicitly tells the model this is a real-time voice/HUD assistant, not a dev session, and that terminal/file/code-execution/cron/home-automation tools should never fire unless the user names that exact capability. This is prompt-level guidance, not a hard restriction — the capability remains available server-side on the Hermes host. There is no calculator tool anymore; arithmetic is left to the model directly.
+- No client-side tool-call visibility exists anymore (non-streaming `/v1/chat/completions`), so the HUD no longer shows a distinct "Searching..." status while Hermes' web search tool runs — only "Thinking..." during the call.
 
-- **`src/server/agent/visual-classifier.ts`** — `isVisualQuery()` makes a **raw `fetch()` to the Gemini REST API directly** (`generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent`), bypassing Mastra entirely for speed (~200-300ms). It's a yes/no classifier (`temperature: 0`, `maxOutputTokens: 3`) asking "would a photo help answer this query", with an extensive prompt handling figurative language ("I see what you mean" ≠ visual).
+### 2. The visual query classifier (implemented, currently unused at runtime) — unchanged by the Hermes migration
+
+- **`src/server/agent/visual-classifier.ts`** — `isVisualQuery()` makes a **raw `fetch()` to the Gemini REST API directly** (`generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent`), completely independent of the main agent, for speed (~200-300ms). It's a yes/no classifier (`temperature: 0`, `maxOutputTokens: 3`) asking "would a photo help answer this query", with an extensive prompt handling figurative language ("I see what you mean" ≠ visual).
 - **Current status**: the live pipeline (`TranscriptionManager.processCurrentQuery`) hardcodes `isVisual: true` and always attaches whatever photo was captured — the comment there reads *"Always pass the photo — no classifier, image is always included in context"*. `isVisualQuery()` is exercised only by the eval suite (`bun run test:visual*`) against fixture datasets in `src/server/test/eval-tests/visual/fixtures/`. Treat it as a validated-but-shelved component: don't assume it's gating what's sent to the main agent today.
-- Uses `GOOGLE_GENERATIVE_AI_API_KEY` and the same `LLM_MODEL` env var as the main agent, but calls the API directly rather than through Mastra's model layer.
+- Uses `GOOGLE_GENERATIVE_AI_API_KEY` and `LLM_MODEL` — these env vars are now scoped **only** to this classifier, not the main agent (which uses `HERMES_MODEL` instead).
 
 ### Other external AI/data APIs (non-LLM)
 
 - **Google Maps Geocoding API** (`LocationManager.refreshGeocoding`) — reverse-geocodes GPS coordinates into street/neighborhood/city/state/country, cached 10 min or until the user moves >~1km. Requires `GOOGLE_MAPS_API_KEY`.
 - **Google Weather API** (`LocationManager.refreshWeather`) — current conditions, cached 30 min, only fetched when the query is weather-related (`isWeatherQuery()` keyword match). Requires `GOOGLE_WEATHER_API_KEY`.
-- **Jina AI Search** — see tools above.
 - Location/weather fetches only happen when `LocationManager.queryNeedsLocation()` (keyword-based in `utils/location-keywords.ts`) returns true, to avoid a Maps/Weather call on every single query.
+- Web search is now Hermes' own `web_search` tool, not a locally-defined tool — see above.
 
 ## Key implementation quirks worth knowing before touching this code
 
@@ -83,7 +85,8 @@ There are **two separate AI touchpoints**, both calling Google's Gemini API — 
 - **Chat history is in-memory only** — `ChatHistoryManager` docstring says "MongoDB persistence is disabled for MVP." The `Conversation` Mongoose schema (`db/schemas/conversation.schema.ts`) exists but nothing currently writes to it; only `UserSettings` (theme, chat-history-enabled flag) is actually persisted to MongoDB.
 - **Auth model**: three Hono sub-apps in `routes/routes.ts` — `publicApi` (no auth), `protectedApi` (authenticated, works without live glasses — settings), `sessionApi` (authenticated + requires a live `User` in `SessionManager`, else 404). See `issues/auth-by-default/` for the design rationale.
 - **`issues/` directory** holds design docs and postmortems for specific bugs/features (race conditions, reconnect handling, wake-word cutoff, etc.) — check there before re-investigating a previously-solved edge case.
-- **`ARCHITECTURE_PLAN.md`** at the repo root is the original pre-implementation design doc — useful for intent/history, but this CLAUDE.md and the code itself are the source of truth for current behavior since the plan predates some implementation decisions (e.g. the visual classifier ended up unused).
+- **`ARCHITECTURE_PLAN.md`** at the repo root is the original pre-implementation design doc — useful for intent/history, but this CLAUDE.md and the code itself are the source of truth for current behavior since the plan predates some implementation decisions (e.g. the visual classifier ended up unused, and the original Mastra-based agent was later replaced by the Hermes Agent integration).
+- **The main agent has a hard external dependency**: `generateResponse()` throws immediately if `HERMES_API_URL`/`HERMES_API_KEY` aren't set, and every query blocks on a network call to a gateway this repo doesn't run or deploy. If that gateway is down, slow, or misconfigured, every query falls back to `QueryProcessor`'s generic "I had trouble processing that" response (the `try/catch` around `generateResponse()` already handles this) — there's no local fallback model.
 
 ## Environment variables
 
@@ -93,17 +96,19 @@ There are **two separate AI touchpoints**, both calling Google's Gemini API — 
 | `PACKAGE_NAME` | **yes** | `src/index.ts` — must match the MentraOS console app registration |
 | `MENTRAOS_API_KEY` | **yes** | `src/index.ts` — glasses session auth |
 | `COOKIE_SECRET` | no (falls back to API key) | `src/index.ts` |
-| `LLM_MODEL` | no (default `gemini-3.1-flash-lite-preview`) | `agent/MentraAgent.ts` via `config.ts`, `agent/prompt.ts`, `agent/visual-classifier.ts` |
-| `LLM_PROVIDER` | no (default `Google`, display-only) | `agent/prompt.ts` |
+| `HERMES_API_URL` | **yes** | `agent/MentraAgent.ts` via `config.ts` — base URL of the externally-hosted Hermes gateway's OpenAI-compatible API |
+| `HERMES_API_KEY` | **yes** | `agent/MentraAgent.ts` via `config.ts` — bearer token matching the Hermes gateway's `API_SERVER_KEY` |
+| `HERMES_MODEL` | no (default `hermes-agent`, cosmetic) | `agent/MentraAgent.ts` via `config.ts` |
+| `HERMES_DISPLAY_NAME` / `HERMES_DISPLAY_PROVIDER` | no (default `Hermes Agent` / `Nous Research`) | `agent/prompt.ts` — self-identity text only |
+| `LLM_MODEL` | no (default `gemini-3.1-flash-lite-preview`) | `agent/visual-classifier.ts` **only** (not the main agent anymore) |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | for the visual classifier / Gemini calls | `agent/visual-classifier.ts` |
 | `GOOGLE_MAPS_API_KEY` | for location/reverse-geocoding | `manager/LocationManager.ts` |
 | `GOOGLE_WEATHER_API_KEY` | for weather answers | `manager/LocationManager.ts` |
-| `JINA_API_KEY` | for web search tool | `agent/tools/search.tool.ts` |
 | `MONGODB_URI` | for persisted user settings (skips silently if unset) | `db/connection.ts` |
 | `PUBLIC_URL` | for processing/start sound effects served to glasses | `manager/TranscriptionManager.ts`, `manager/QueryProcessor.ts`, `api/debug.ts` |
 | `NODE_ENV` | no | dev-only routes, HMR, debug overlay auto-open |
 
-Note: only `PORT`, `PACKAGE_NAME`, `MENTRAOS_API_KEY` are documented in `.env.example` today — the rest above are inferred from code and should probably be added there too if you're setting up a new environment.
+Note: `.env.example` documents `PORT`, `PACKAGE_NAME`, `MENTRAOS_API_KEY`, `HERMES_API_URL`, `HERMES_API_KEY` — the rest above are inferred from code and should probably be added there too if you're setting up a new environment. `JINA_API_KEY` is gone — web search is now Hermes' own tool.
 
 ## Commands
 

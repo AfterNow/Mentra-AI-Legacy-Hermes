@@ -21,8 +21,7 @@ Mentra AI is a voice assistant app for [MentraOS](https://docs.mentra.glass) sma
 
 - **Voice activation** — say "Hey Mentra" (or close variants tolerant of transcription drift) to start listening
 - **Vision** — on camera-equipped glasses, a photo is captured the moment the wake word fires and passed to the model alongside the query
-- **Web search** — the agent can search the web (via Jina AI) for real-time information, capped at one search per query
-- **Calculator** — arithmetic, conversions, and percentages handled by a dedicated tool rather than left to the model
+- **Web search & agentic tools** — the assistant is backed by [Hermes Agent](https://hermes-agent.nousresearch.com/docs) (Nous Research), which brings its own web search and reasoning — no locally-defined tools to maintain
 - **Location & weather aware** — reverse-geocodes GPS and fetches weather only when the query needs it, with per-session caching
 - **Conversation memory** — recent turns (up to 30, within a 1-hour window) are folded into the prompt for follow-up questions
 - **Phone notification context** — recent phone notifications are available to the model for situational awareness
@@ -62,11 +61,12 @@ Transcription   Photo     Location  Notification  Chat    Audio/Storage   QueryP
                                           │
                                           ▼
                           ┌───────────────────────────────┐
-                          │ Mentra Agent (Mastra)          │
-                          │  - dynamic system prompt       │
-                          │  - google/gemini-3.1-flash-lite│
-                          │  - tools: search / calc /      │
-                          │    thinking                    │
+                          │ Hermes Agent (external HTTP)   │
+                          │  POST /v1/chat/completions     │
+                          │  - dynamic system prompt        │
+                          │    (layered on top of Hermes'   │
+                          │     own)                        │
+                          │  - Hermes' own web search / etc │
                           └───────────────────────────────┘
                                           │
                                           ▼
@@ -79,8 +79,8 @@ Transcription   Photo     Location  Notification  Chat    Audio/Storage   QueryP
 2. Once the user stops talking (silence timeout, tuned to give a grace period after a finalized utterance so multi-sentence queries aren't cut early), the accumulated query text and the pre-captured photo are handed to the pipeline.
 3. Live hardware capabilities (`hasDisplay` / `hasCamera` / `hasSpeaker`) are read from the SDK session — never assumed from the device model.
 4. If the query needs location or weather, coordinates are fetched and geocoded/weather-checked (both cached, to avoid hammering Google Maps/Weather on every turn).
-5. A fresh system prompt is built for this exact query — it encodes device capabilities, response length limits, vision availability, and current context (location, time, notifications, chat history).
-6. The Mastra agent generates a response, optionally calling the search, calculator, or thinking tool.
+5. A fresh system prompt is built for this exact query — it encodes device capabilities, response length limits, vision availability, and current context (location, time, notifications). Conversation history is sent as real chat messages alongside it.
+6. `generateResponse()` calls the externally-hosted Hermes Agent gateway's `/v1/chat/completions`, which does its own reasoning and (if needed) its own tool calls server-side, and returns a final answer.
 7. The response is pushed to the HUD (raw text) and/or spoken via TTS (reformatted for speech), and broadcast to the webview over SSE.
 8. The turn is saved to in-memory chat history for future context.
 
@@ -89,14 +89,14 @@ Transcription   Photo     Location  Notification  Chat    Audio/Storage   QueryP
 | Path | Purpose |
 |---|---|
 | `MentraAI.ts` | `AppServer` subclass — glasses session lifecycle (`onSession`/`onStop`), welcome message, reconnect handling |
-| `agent/` | The AI agent: Mastra `Agent` construction, system prompt builder, tools, visual classifier |
+| `agent/` | The AI agent: Hermes Agent HTTP client, system prompt builder, visual classifier |
 | `manager/` | Per-user manager classes (transcription, photo, location, notifications, chat history, audio, storage, input, query orchestration) |
 | `session/User.ts` | Per-user state container that composes all managers |
 | `api/` | Pure handler functions for each endpoint (not routed directly) |
 | `routes/routes.ts` | The single routing table — public / auth-only / session-required sub-apps |
 | `db/` | Mongoose connection + schemas (conversations, user settings) |
 | `utils/` | Wake word detection, TTS text formatting, location keyword matching, auth middleware |
-| `constants/config.ts` | Response-length limits, cache durations, agent model/step settings |
+| `constants/config.ts` | Response-length limits, cache durations, Hermes Agent connection settings |
 | `test/` | Unit tests + LLM eval suite (fixture-driven) |
 
 ### Frontend layout (`src/frontend/`)
@@ -110,12 +110,12 @@ A React 19 + Tailwind v4 webview, authenticated via `@mentra/react`'s `useMentra
 
 ## Where the AI lives
 
-The assistant's intelligence is split across two things, both backed by Google's Gemini models:
-
-- **The conversational agent** (`src/server/agent/MentraAgent.ts` + `prompt.ts` + `tools/`) — a [Mastra](https://mastra.ai) `Agent`, model configurable via `LLM_MODEL` (defaults to `gemini-3.1-flash-lite-preview`), rebuilt fresh for every query with a dynamically-generated system prompt reflecting the current device, context, and conversation history. It has three tools: web search (Jina AI), a calculator (`expr-eval`), and a "thinking" scratchpad. Multimodal input (text + up to 3 photos: current + 2 previous) is passed directly to the model when a camera is present.
-- **A standalone visual-query classifier** (`src/server/agent/visual-classifier.ts`) — a fast, low-token, direct Gemini REST API call that judges whether a query needs the camera photo to answer. It's built and covered by a fixture-based eval suite (`bun run test:visual`), but is not currently wired into the live request path — the pipeline always attaches whatever photo was captured at wake-word time.
+- **The conversational agent** (`src/server/agent/MentraAgent.ts` + `prompt.ts`) calls an **externally-hosted [Hermes Agent](https://hermes-agent.nousresearch.com/docs) gateway** — a self-hosted, MIT-licensed agent from Nous Research that someone runs themselves (`hermes gateway`) and that exposes an OpenAI-compatible `/v1/chat/completions` endpoint. This app is a client of that gateway, not a host of it: it points at `HERMES_API_URL`/`HERMES_API_KEY` and sends a fresh, dynamically-generated system prompt plus conversation history as real chat messages on every query. Hermes handles its own reasoning and tool calls (including web search) server-side — this repo no longer defines or runs any tools itself. Multimodal input (text + up to 3 photos: current + 2 previous, as `image_url` data URLs) is sent when a camera is present, current-first with clear labeling so the model always knows which photo is live.
+- **A standalone visual-query classifier** (`src/server/agent/visual-classifier.ts`) — unrelated to the Hermes migration — is a fast, low-token, direct Gemini REST API call that judges whether a query needs the camera photo to answer. It's built and covered by a fixture-based eval suite (`bun run test:visual`), but is not currently wired into the live request path — the pipeline always attaches whatever photo was captured at wake-word time.
 
 Location and weather are handled separately via Google Maps Geocoding and Google Weather APIs — not LLM calls, just cached lookups triggered by keyword-matched queries.
+
+**Security note**: Hermes runs with its default `hermes-api-server` toolset, which is broad (terminal, file access, browser automation, code execution, scheduling, and more), not scoped down by this app. The system prompt explicitly instructs the model to treat this as a real-time voice/HUD assistant and avoid those tools unless a user explicitly names that exact capability — but that's a prompt-level guardrail, not a hard restriction enforced by this codebase. See `CLAUDE.md` for detail.
 
 See [`CLAUDE.md`](./CLAUDE.md) for a deeper technical walkthrough (env vars, implementation quirks, conventions).
 
@@ -158,11 +158,12 @@ ngrok http --url=<YOUR_NGROK_URL> 3000
 | Variable | Required | Enables |
 |---|---|---|
 | `PORT`, `PACKAGE_NAME`, `MENTRAOS_API_KEY` | **yes** | Core app / glasses auth |
-| `LLM_MODEL`, `LLM_PROVIDER` | no | Override the default Gemini model |
+| `HERMES_API_URL`, `HERMES_API_KEY` | **yes** | The conversational agent — must point at an already-running Hermes gateway (`hermes gateway` with `API_SERVER_ENABLED=true`) |
+| `HERMES_MODEL` | no | Cosmetic model label sent to Hermes (defaults to `hermes-agent`) |
+| `LLM_MODEL` | no | Overrides the Gemini model used by the **visual classifier only** (not the main agent) |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | for Gemini calls | Visual classifier eval suite |
 | `GOOGLE_MAPS_API_KEY` | for location answers | Reverse geocoding |
 | `GOOGLE_WEATHER_API_KEY` | for weather answers | Current conditions |
-| `JINA_API_KEY` | for web search | The `search` tool |
 | `MONGODB_URI` | for persisted settings | Theme preference storage |
 | `PUBLIC_URL` | for audio cues | Wake/processing sound effects on glasses |
 
