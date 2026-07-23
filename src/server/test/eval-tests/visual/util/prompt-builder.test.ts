@@ -23,7 +23,6 @@ function makeContext(overrides: Partial<AgentContext> = {}): AgentContext {
     location: null,
     localTime: "3:00 PM",
     notifications: "No recent notifications.",
-    conversationHistory: [],
     ...overrides,
   };
 }

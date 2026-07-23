@@ -110,20 +110,20 @@ export class PhotoManager {
   }
 
   /**
-   * Get all photos for agent context (current + previous)
-   * Returns array of Buffers suitable for Mastra/AI SDK
+   * Get all photos for agent context (current + previous), current first.
+   * Includes mimeType so callers can build data: URLs for multimodal requests.
    */
-  getPhotosForContext(): Buffer[] {
-    const photos: Buffer[] = [];
+  getPhotosForContext(): { buffer: Buffer; mimeType: string }[] {
+    const photos: { buffer: Buffer; mimeType: string }[] = [];
 
     // Add current photo first
     if (this.currentPhoto) {
-      photos.push(this.currentPhoto.buffer);
+      photos.push({ buffer: this.currentPhoto.buffer, mimeType: this.currentPhoto.mimeType });
     }
 
     // Add previous photos
     for (const photo of this.previousPhotos) {
-      photos.push(photo.buffer);
+      photos.push({ buffer: photo.buffer, mimeType: photo.mimeType });
     }
 
     return photos;

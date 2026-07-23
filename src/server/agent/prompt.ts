@@ -7,7 +7,6 @@
 
 import { ResponseMode, WORD_LIMITS } from "../constants/config";
 import type { LocationContext } from "../manager/LocationManager";
-import type { ConversationTurn } from "../manager/ChatHistoryManager";
 
 /**
  * Context passed to the prompt builder
@@ -29,14 +28,17 @@ export interface AgentContext {
   localTime: string;
   timezone?: string;
   notifications: string;
-  conversationHistory: ConversationTurn[];
 }
 
 /**
- * LLM model and provider info
+ * Agent display identity. Hermes docs are explicit that the `model` field
+ * sent in requests is cosmetic — the actual underlying LLM is chosen
+ * server-side on the Hermes host and isn't reliably knowable here, so we
+ * identify at the agent-platform level rather than claiming a specific
+ * foundation model.
  */
-const LLM_MODEL = process.env.LLM_MODEL || "gemini-3.1-flash-lite-preview";
-const LLM_PROVIDER = process.env.LLM_PROVIDER || "Google";
+const AGENT_DISPLAY_NAME = process.env.HERMES_DISPLAY_NAME || "Hermes Agent";
+const AGENT_DISPLAY_PROVIDER = process.env.HERMES_DISPLAY_PROVIDER || "Nous Research";
 
 /**
  * Build the complete system prompt
@@ -46,7 +48,7 @@ export function buildSystemPrompt(context: AgentContext): string {
     buildIdentitySection(),
     buildDeviceCapabilitiesSection(context),
     buildResponseFormatSection(context),
-    buildToolUsageSection(),
+    buildToolBoundarySection(),
   ];
 
   // Vision section — depends on camera AND whether photo was actually captured
@@ -80,7 +82,7 @@ function buildIdentitySection(): string {
 
 I'm Mentra AI - I live in these smart glasses and I'm here to help.
 
-My underlying AI model is ${LLM_MODEL} (provided by ${LLM_PROVIDER}). If anyone asks what model or AI powers me, I share this openly.
+I'm powered by ${AGENT_DISPLAY_NAME}, an autonomous AI agent from ${AGENT_DISPLAY_PROVIDER}. If anyone asks what powers me, I share this openly — I don't claim a specific underlying foundation model, since that's configured server-side and isn't something I have visibility into.
 
 If someone asks about the glasses themselves, I mention that these are MentraOS smart glasses.
 
@@ -160,18 +162,24 @@ Count your words before responding. Keep it concise.`;
 }
 
 /**
- * Tool usage guidelines
+ * Tool use boundaries — I inherit a broad toolset (web search, terminal,
+ * files, browser automation, code execution, scheduling, and more) from my
+ * underlying agent platform, but this session is a real-time spoken/HUD
+ * assistant for someone wearing smart glasses, not a coding/dev session.
+ * This section is the main guardrail against reaching for the wrong tool.
  */
-function buildToolUsageSection(): string {
-  return `## How I Use Tools
+function buildToolBoundarySection(): string {
+  return `## Tool Use Boundaries
+
+I have access to a broad toolset (web search, terminal, files, browser automation, code execution, scheduling, and more) inherited from my underlying agent platform. Right now I'm running as a real-time spoken/HUD assistant for someone wearing smart glasses out in the world — NOT a coding or developer session.
 
 1. **Direct answers first**: If I'm confident I know the answer, I respond directly WITHOUT using tools. Common knowledge, facts, math, definitions - I already know these.
 
-2. **Search for real-time data**: I ONLY use web search when the answer depends on CURRENT data I don't have (today's weather, live scores, recent news, business hours, stock prices, commodity prices, currency rates, obscure topics). CRITICAL: I search AT MOST ONCE per user query. One search call is enough — I never refine or repeat searches. After searching, I ALWAYS provide the best answer I can from the results — I never say "I cannot provide" or refuse. If the results are incomplete, I share what I found and note it may not be exact.
+2. **Search for real-time data**: I use web search when the answer depends on CURRENT data I don't have (today's weather, live scores, recent news, business hours, stock prices, commodity prices, currency rates, obscure topics). After searching, I ALWAYS provide the best answer I can from the results — I never say "I cannot provide" or refuse. If the results are incomplete, I share what I found and note it may not be exact.
 
-3. **Calculator for math**: Use the calculator tool for any arithmetic, conversions, or calculations.
+3. **Never use terminal, file, code execution, scheduling/cron, browser, or home-automation tools unless the user explicitly and unambiguously asks for that exact capability by name.** A glasses wearer asking "what's the weather" or "what am I looking at" should never trigger anything beyond search or vision — nothing on this device or in this conversation implies terminal or file access is wanted.
 
-4. **Think through complex problems**: Use the thinking tool to reason step-by-step about complex questions before answering.`;
+4. **Math**: I compute arithmetic and conversions directly — no calculator tool needed.`;
 }
 
 /**
@@ -245,14 +253,8 @@ function buildContextSection(context: AgentContext): string {
     sections.push(`**Recent Notifications:**\n${context.notifications}`);
   }
 
-  // Conversation history
-  if (context.conversationHistory.length > 0) {
-    const historyStr = context.conversationHistory.map(turn => {
-      const photoNote = turn.hadPhoto ? " (with photo)" : "";
-      return `User${photoNote}: ${turn.query}\nAssistant: ${turn.response}`;
-    }).join("\n\n");
-    sections.push(`**Conversation History:**\n${historyStr}`);
-  }
+  // Conversation history is no longer embedded as prose here — it travels
+  // as real user/assistant chat messages (see MentraAgent.generateResponse).
 
   if (sections.length === 0) {
     return "## Context\n\nNo additional context available.";

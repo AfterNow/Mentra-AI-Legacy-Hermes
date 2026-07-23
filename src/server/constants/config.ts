@@ -60,11 +60,18 @@ export const PHOTO_SETTINGS = {
 };
 
 /**
- * Agent settings
+ * Hermes Agent settings — the externally-hosted Hermes gateway
+ * (`hermes gateway` with API_SERVER_ENABLED=true) that answers queries.
+ * Hermes owns its own tool-call loop server-side; there's no client-side
+ * step budget to configure here.
  */
-export const AGENT_SETTINGS = {
-  // Maximum tool call iterations
-  maxSteps: 5,
-  // Model identifier (Mastra format: "provider/model")
-  model: `google/${process.env.LLM_MODEL || 'gemini-3.1-flash-lite-preview'}`,
+export const HERMES_SETTINGS = {
+  // Base URL of the Hermes OpenAI-compatible API, e.g. https://your-hermes-host:8642/v1
+  apiUrl: process.env.HERMES_API_URL,
+  // Bearer token matching the Hermes gateway's API_SERVER_KEY
+  apiKey: process.env.HERMES_API_KEY,
+  // Cosmetic per Hermes docs — the actual model is chosen server-side on the Hermes host
+  model: process.env.HERMES_MODEL || 'hermes-agent',
+  // Abort a hung/slow call rather than stall the glasses pipeline indefinitely
+  requestTimeoutMs: 30000,
 };

@@ -22,7 +22,6 @@
   "description": "AI assistant for MentraOS smart glasses",
   "dependencies": {
     "@googlemaps/google-maps-services-js": "^3.4.2",
-    "@mastra/core": "^1.4.0",
     "@mentra/react": "2.1.2",
     "@mentra/sdk": "3.0.0-alpha.4",
     "@radix-ui/react-scroll-area": "^1.2.2",
@@ -32,7 +31,6 @@
     "bun-plugin-tailwind": "^0.1.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "expr-eval": "^2.0.2",
     "framer-motion": "^12.34.0",
     "hono": "^4.11.3",
     "lottie-react": "^2.4.1",
